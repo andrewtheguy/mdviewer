@@ -1,4 +1,4 @@
-no backwards compatibility needed
+Strict no backward compatibility or legacy code path no matter what.
 
 delete all unused public methods since the library is internal only
 
