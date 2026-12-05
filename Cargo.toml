@@ -1,0 +1,50 @@
+[package]
+name = "mdviewer"
+version = "0.1.0"
+edition = "2024"
+description = "Markdown/text viewer with full-text search over documents stored in S3"
+license = "MIT"
+
+[dependencies]
+axum = { version = "0.8", features = ["macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net", "sync", "time"] }
+futures = "0.3"
+aws-sdk-s3 = "1"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The frontend bundle build.rs stages: `debug-embed` so a debug build compiles
+# it in too instead of reading the folder at run time, `interpolate-folder-path`
+# to read it from Cargo's OUT_DIR.
+rust-embed = { version = "8.11.0", features = ["debug-embed", "interpolate-folder-path"] }
+new_mime_guess = "4"
+clap = { version = "4", features = ["derive", "env"] }
+dotenvy = "0.15"
+anyhow = "1"
+thiserror = "2"
+log = "0.4"
+env_logger = "0.11"
+urlencoding = "2.1"
+rand = "0.9"
+base64 = "0.22"
+bcrypt = "0.19"
+rpassword = "7"
+jiff = "0.2"
+regex = "1"
+md-5 = "0.10"
+hex = "0.4"
+
+[build-dependencies]
+anyhow = "1"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+tempfile = "3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "cookies"] }
+
+# bcrypt runs on every login and in the auth tests; unoptimised it takes seconds.
+[profile.dev.package.bcrypt]
+opt-level = 3
+
+[profile.dev.package.blowfish]
+opt-level = 3
