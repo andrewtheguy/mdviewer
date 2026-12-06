@@ -669,9 +669,12 @@ impl Db {
         sort: Sort,
         page: Page,
     ) -> sqlx::Result<(Vec<CollectionTitle>, i64)> {
+        // Counts the groups the query below returns: titles that share a sort
+        // key (`Ep 1`, `ep 01`) are still separate groups.
         let total: i64 = sqlx::query_scalar(
-            "SELECT COUNT(DISTINCT title_sort) FROM documents WHERE collection = ?",
+            "SELECT COUNT(DISTINCT COALESCE(title, ?)) FROM documents WHERE collection = ?",
         )
+        .bind(NO_TITLE)
         .bind(collection)
         .fetch_one(&self.pool)
         .await?;
@@ -933,6 +936,16 @@ pub(crate) mod tests {
             // The placeholder's leading `_` sorts before letters.
             [NO_TITLE, "Ep 2", "Ep 10"]
         );
+
+        // Titles with the same sort key are separate groups, and counted so.
+        db.upsert_documents(&[
+            doc("t/a/a.md", "Show 3", Some("Episode 1"), 1),
+            doc("t/b/a.md", "Show 3", Some("Episode 01"), 2),
+        ])
+        .await
+        .unwrap();
+        let (titles, total) = db.collection_titles("Show 3", by_name, PAGE).await.unwrap();
+        assert_eq!((titles.len(), total), (2, 2));
 
         let (docs, total) = db
             .collection_documents("Show 2", TitleFilter::Untitled, by_name, PAGE)

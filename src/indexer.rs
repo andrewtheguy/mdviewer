@@ -51,7 +51,8 @@ fn parse_metadata(json: &str) -> Result<FolderMetadata, String> {
             value["type"]
         ));
     }
-    if value["version"] != 1 {
+    // The number 1, however it is written (`1`, `1.0`); never a string.
+    if value["version"].as_f64() != Some(1.0) {
         return Err(format!("expected version 1, got {}", value["version"]));
     }
     let (Some(collection), Some(title)) = (value["collection"].as_str(), value["title"].as_str())
@@ -466,10 +467,15 @@ mod tests {
         let no_date =
             r#"{"type":"transcribefoldermetadata","version":1,"collection":"C","title":"T"}"#;
         assert_eq!(parse_metadata(no_date).unwrap().creation_date, "");
+        let float_version =
+            r#"{"type":"transcribefoldermetadata","version":1.0,"collection":"C","title":"T"}"#;
+        assert!(parse_metadata(float_version).is_ok());
         for invalid in [
             "not json",
             r#"{"type":"other","version":1,"collection":"C","title":"T"}"#,
             r#"{"type":"transcribefoldermetadata","version":2,"collection":"C","title":"T"}"#,
+            r#"{"type":"transcribefoldermetadata","version":1.5,"collection":"C","title":"T"}"#,
+            r#"{"type":"transcribefoldermetadata","version":"1","collection":"C","title":"T"}"#,
             r#"{"type":"transcribefoldermetadata","version":1,"collection":"C"}"#,
         ] {
             assert!(parse_metadata(invalid).is_err(), "{invalid}");

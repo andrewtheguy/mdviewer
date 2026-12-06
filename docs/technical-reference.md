@@ -122,7 +122,7 @@ A full reindex starts from the UI (`POST /api/app/search/reindex`), runs in the 
 }
 ```
 
-`running` and `syncing` are true from the moment a job is queued, so the UI's overlay appears straight away. `total` counts indexable files, `skipped` those in folders without valid metadata, `errors` files that could not be fetched or stored.
+`running` and `syncing` are true from the moment a job is queued, so the UI's overlay appears straight away. `runnerAlive` is false once the runner's heartbeat is over 10 seconds old; a job still marked active then belongs to a runner that stopped, so the UI drops the overlay, says the runner stopped, and keeps polling until a runner comes back. `total` counts indexable files, `skipped` those in folders without valid metadata, `errors` files that could not be fetched or stored.
 
 ## Incremental Sync
 
@@ -199,7 +199,7 @@ Each folder in S3 can contain a `metadata.json` file that provides metadata for 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `type` | string | Yes | Must be `"transcribefoldermetadata"` |
-| `version` | number | Yes | Must be `1` |
+| `version` | number | Yes | Must be the number `1` (`1.0` too, not `"1"`) |
 | `collection` | string | Yes | Collection/category name |
 | `title` | string | Yes | Title for the folder's contents |
 | `creation_date` | string | No | ISO 8601 datetime, overrides S3 lastModified |
@@ -237,7 +237,7 @@ Every setting is a command-line flag that also reads an environment variable; a 
 | Variable | Flag | Default | Description |
 |----------|------|---------|-------------|
 | `BIND` | `--bind` | `:3000` | `HOST:PORT`, `:PORT` (every interface) or `[IPV6]:PORT` |
-| `AUTH_DISABLED` | `--auth-disabled` | off | `true` disables authentication |
+| `AUTH_DISABLED` | `--auth-disabled` | off | `true` disables authentication; any value other than `true`/`yes`/`on`/`1` or `false`/`no`/`off`/`0` (an empty one included) fails start-up |
 | `AUTH_CREDENTIAL_B64` | `--auth-credential-b64` | | Required unless auth is disabled: base64 of `username:bcryptHash` (`$2a$`, `$2b$` or `$2y$`) |
 
 ### `mdviewer job-runner`

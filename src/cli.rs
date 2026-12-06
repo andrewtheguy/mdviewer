@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use clap::builder::FalseyValueParser;
+use clap::builder::BoolishValueParser;
 use clap::{Args, Parser, Subcommand};
 
 /// Every setting also reads from its environment variable; a `.env` in the
@@ -34,8 +34,10 @@ pub struct ServerArgs {
     #[arg(long, env = "BIND", default_value = ":3000", value_parser = parse_bind)]
     pub bind: String,
 
-    /// Turn authentication off entirely
-    #[arg(long, env = "AUTH_DISABLED", value_parser = FalseyValueParser::new())]
+    /// Turn authentication off entirely; the variable must be a clear
+    /// true/false (true, yes, on, 1 / false, no, off, 0), so a typo fails
+    /// start-up instead of turning authentication off
+    #[arg(long, env = "AUTH_DISABLED", value_parser = BoolishValueParser::new())]
     pub auth_disabled: bool,
 
     /// base64("username:bcryptHash"), as `mdviewer gen-auth` prints it;

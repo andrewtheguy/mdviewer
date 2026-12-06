@@ -42,6 +42,8 @@ export function DocumentViewer({ onLogout, onUnauthorized }: DocumentViewerProps
   // Reindex and sync state
   const [isReindexing, setIsReindexing] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
+  // A job is still marked active but the job runner's heartbeat expired
+  const [runnerStalled, setRunnerStalled] = useState(false);
   const [isLoggingOut, setIsLoggingOut] = useState(false);
 
   // Use custom hooks for state management
@@ -360,9 +362,12 @@ export function DocumentViewer({ onLogout, onUnauthorized }: DocumentViewerProps
           onUnauthorized();
           return;
         }
-        const data: { running: boolean; syncing: boolean } = await response.json();
-        const nowReindexing = data.running;
-        const nowSyncing = data.syncing;
+        const data: { running: boolean; syncing: boolean; runnerAlive: boolean } =
+          await response.json();
+        // A job the runner stopped working on no longer blocks the (still readable) index
+        const nowReindexing = data.running && data.runnerAlive;
+        const nowSyncing = data.syncing && data.runnerAlive;
+        const nowStalled = (data.running || data.syncing) && !data.runnerAlive;
 
         // Reset failure counter on success
         consecutiveStatusFailuresRef.current = 0;
@@ -385,6 +390,7 @@ export function DocumentViewer({ onLogout, onUnauthorized }: DocumentViewerProps
         setIsReindexing(nowReindexing);
         wasSyncingRef.current = nowSyncing;
         setIsSyncing(nowSyncing);
+        setRunnerStalled(nowStalled);
       } catch (err) {
         consecutiveStatusFailuresRef.current++;
         console.error(
@@ -396,12 +402,12 @@ export function DocumentViewer({ onLogout, onUnauthorized }: DocumentViewerProps
 
     checkStatus();
 
-    // Poll while reindexing or syncing
-    if (isReindexing || isSyncing) {
+    // Poll while reindexing or syncing, and while waiting for a stopped runner to come back
+    if (isReindexing || isSyncing || runnerStalled) {
       const interval = setInterval(checkStatus, 2000);
       return () => clearInterval(interval);
     }
-  }, [isReindexing, isSyncing, onUnauthorized]);
+  }, [isReindexing, isSyncing, runnerStalled, onUnauthorized]);
 
   // Trigger search on initial load if query in URL, or load recent files if on /recent, or load collections if on /collections
   useEffect(() => {
@@ -589,6 +595,12 @@ export function DocumentViewer({ onLogout, onUnauthorized }: DocumentViewerProps
         </div>
       </CardHeader>
       <CardContent className="p-0 sm:p-6 pt-0 sm:pt-0 space-y-4">
+        {runnerStalled && (
+          <div className="mx-4 sm:mx-0 p-3 text-sm text-red-600 bg-red-50 rounded-md dark:bg-red-900/20 dark:text-red-400">
+            The job runner stopped before its job finished. Start <code>mdviewer job-runner</code> to
+            continue.
+          </div>
+        )}
         {error && (
           <div className="mx-4 sm:mx-0 p-3 text-sm text-red-600 bg-red-50 rounded-md dark:bg-red-900/20 dark:text-red-400">
             {error}
