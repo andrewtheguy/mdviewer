@@ -1,6 +1,6 @@
 # Markdown Viewer
 
-A web-based markdown viewer from S3 storage and full-text search powered by SQLite FTS5. Built with Node.js, React, and Tailwind CSS.
+A web-based viewer for markdown and text files stored in S3, with full-text search powered by SQLite FTS5. Rust (axum + sqlx) backend with an embedded React frontend, in one binary.
 
 > [!IMPORTANT]
 > This is a personal work-in-progress project.
@@ -10,31 +10,45 @@ A web-based markdown viewer from S3 storage and full-text search powered by SQLi
 
 ## Features
 
-- Browse and view markdown or text files stored in S3
+- Browse and view markdown or text files stored in S3, grouped into collections and titles
 - Rendered markdown preview with styling
-- Full-text search across `.txt` and `.md` files using SQLite FTS5
+- Full-text search across `.txt` and `.md` files using SQLite FTS5 (trigram, CJK included)
 - Highlighted search results with content preview
-- Folder navigation and file management
-- Incremental sync for updated files via timestamp manifest
+- Folder navigation
+- One-click full reindex from the UI, with progress
+- Incremental sync for updated files via a timestamp manifest
 
-## Prerequisites
+## How it runs
 
-- [Node.js](https://nodejs.org) v24+
-- S3-compatible storage (Garage, Ceph, etc.)
+The `mdviewer` binary has two long-running commands that share one SQLite database:
 
-## Installation
+- **`mdviewer server`**: the web UI and API. It only reads the index.
+- **`mdviewer job-runner`**: the only process that talks to S3 and writes the index. It runs the periodic sync, and the reindex and sync jobs queued by the UI's buttons.
+
+The UI's Reindex and Sync buttons queue a job in the database, and the runner picks it up within about a second. Run both, pointed at the same `SQLITE_DB_PATH`. See [docs/technical-reference.md](docs/technical-reference.md) for the details.
+
+## Building
+
+Prerequisites:
+
+- [Rust](https://rustup.rs/) (stable), with `clang` and [mold](https://github.com/rui314/mold) for linking (`sudo apt install clang mold`)
+- [Bun](https://bun.sh/), which builds the frontend
 
 ```bash
-npm install
+cargo build --release
 ```
+
+Every build, debug included, builds the frontend with Bun and embeds it in the binary (`build.rs`), so there is no separate frontend to deploy.
 
 ## Configuration
 
-Copy `.env.example` to `.env` and configure your environment variables:
+Settings are flags that also read environment variables; a `.env` in the working directory is loaded first. Copy `.env.example` to `.env` and fill it in:
 
 ```bash
 cp .env.example .env
 ```
+
+`mdviewer server --help` and `mdviewer job-runner --help` list every setting.
 
 ## Authentication
 
@@ -43,83 +57,79 @@ Authentication is enabled by default and uses username/password login with a bcr
 1. Generate a packed credential value:
 
 ```bash
-npm run gen-auth -- <username>
+mdviewer gen-auth <username>
 ```
 
-2. Set `AUTH_CREDENTIAL_B64` in `.env` to the generated value.
+2. Set `AUTH_CREDENTIAL_B64` in `.env` to the printed value.
 
 Set `AUTH_DISABLED=true` to disable authentication entirely.
 
-The main app server on port `3000` is protected. The job-runner service on port `3001` is unchanged and not covered by this auth layer.
-
 ## Running
 
-### Development
-
 ```bash
-npm run dev
+mdviewer job-runner &
+mdviewer server
 ```
 
-This starts both the backend server and Vite dev server concurrently.
+The app will be available at http://localhost:3000. On a new database the UI asks for a full reindex first; click **Reindex**.
 
-### Production
+The job runner checks `{S3_INDEX_PREFIX}timestamp_v1.json` every 15 minutes (`SYNC_EVERY`) and re-crawls only the folders it lists as updated.
 
-```bash
-npm run build
-npm run start
-```
+From a checkout, use `cargo run -- server` and `cargo run -- job-runner`.
 
-The app will be available at http://localhost:3000
+### Frontend development
 
-### Job Runner
-
-The job runner handles background tasks like reindexing and incremental sync:
+For hot reload, run `cargo run -- server` and the Vite dev server, which proxies `/api` to port 3000:
 
 ```bash
-npm run job-runner
+cd frontend
+bun install
+bun run dev
 ```
-
-By default, the job runner periodically checks for updated files via a timestamp manifest (`{S3_INDEX_PREFIX}/timestamp_v1.json`) and syncs only changed entries. This can be configured via environment variables (see `.env.example`).
 
 ## Docker
 
-Build and run with Docker:
-
 ```bash
 docker build -t mdviewer .
-docker run -p 3000:3000 --env-file .env mdviewer
+docker compose up
 ```
 
-Or use Docker Compose:
-
-```bash
-docker-compose up
-```
+`docker-compose.yml` runs the server and the job runner from one image, sharing a volume for the search index.
 
 ## Search
 
-Only `.txt` and `.md` files are indexed for search. The search includes:
+Only `.txt` and `.md` files in folders with a valid `metadata.json` are indexed. Search matches substrings, case-insensitively, in:
 
 - File names
 - File content
+- Collection and title names
 
-Search results display highlighted matches and allow you to:
+Search results show highlighted matches and let you:
 - Preview the file
 - Download the file
 - Navigate to the file's folder
 
+## Development
+
+```bash
+cargo clippy --all-targets -- -D warnings
+cargo test
+./scripts/e2e.sh                 # the real binary against a Silo S3 server
+cd frontend && bun run lint && bun run typecheck
+```
+
 ## Tech Stack
 
-- **Runtime**: [Node.js](https://nodejs.org) 24
-- **Frontend**: React 19, Tailwind CSS, shadcn/ui
-- **Search**: SQLite FTS5 (via better-sqlite3)
-- **Storage**: AWS SDK for S3-compatible storage
+- **Backend**: Rust, [axum](https://github.com/tokio-rs/axum), [sqlx](https://github.com/launchbadge/sqlx) (SQLite FTS5), [aws-sdk-s3](https://github.com/awslabs/aws-sdk-rust)
+- **Frontend**: React 19, Tailwind CSS, shadcn/ui, built with Vite and [Bun](https://bun.sh/)
 - **Markdown**: react-markdown with @tailwindcss/typography
+- **End-to-end tests**: [Silo](https://github.com/pgsty/silo) S3 server
 
 ## Documentation
 
-See [docs/technical-reference.md](docs/technical-reference.md) for detailed documentation on:
+See [docs/technical-reference.md](docs/technical-reference.md) for:
+- The server/job-runner split and the job queue
 - Database schema
-- Reindex flow
+- Reindex and sync flows
 - Metadata JSON format
-- API endpoints
+- Configuration and API endpoints

@@ -1,156 +1,143 @@
 # Technical Reference
 
-This document describes the database schema, reindex process, metadata format, and API endpoints for the Markdown Viewer application.
+How the Markdown Viewer is put together: its two processes, the database they share, the reindex and sync jobs, the metadata format, and the HTTP API.
+
+## Architecture
+
+One binary, `mdviewer`, with two long-running commands that share one SQLite file (`SQLITE_DB_PATH`, default `./data/search.sqlite`):
+
+| Command | Role | Talks to S3 | Writes documents |
+|---------|------|-------------|------------------|
+| `mdviewer server` | Web UI (embedded in the binary) and the HTTP API | No | No |
+| `mdviewer job-runner` | Periodic sync, and the reindex/sync jobs the UI requests | Yes | Yes |
+
+The two never talk over the network. The UI's **Reindex** and **Sync** buttons make the server queue a job in the `job_state` table; the runner picks it up within about a second, writes its progress back to the same row, and the UI's status poll reads it from there. The runner refreshes a heartbeat in that row every 2 seconds; when there has been none for 10 seconds the server refuses to queue jobs (503) instead of letting the UI wait on a runner that isn't there.
+
+Only one job runs at a time, and only one runner may use a database: it holds an exclusive lock on `{SQLITE_DB_PATH}.runner.lock`, so a second one exits at start-up.
+
+`mdviewer gen-auth <username>` is a third, one-shot command that prints an `AUTH_CREDENTIAL_B64` value (see [Authentication](#authentication-operations)).
 
 ## Database Schema
 
-The application uses SQLite with FTS5 (Full-Text Search). The database is stored at the path specified by `SQLITE_DB_PATH` environment variable (defaults to `./data/search.sqlite`).
+SQLite in WAL mode, with FTS5 for full-text search.
 
 ### Tables
 
 #### `documents`
 
-The main table storing document metadata and content.
-
 | Column | Type | Description |
 |--------|------|-------------|
 | `rowid` | INTEGER PRIMARY KEY | Auto-incrementing row ID |
 | `id` | TEXT UNIQUE | Base64url-encoded S3 key |
-| `key` | TEXT UNIQUE | Full S3 object key (path to file) |
-| `name` | TEXT | File basename (filename only) |
-| `extension` | TEXT | File extension (txt, md, etc.) |
-| `size` | INTEGER | File size in bytes |
-| `last_modified` | INTEGER | Unix timestamp of last modification |
-| `last_modified_iso` | TEXT | ISO 8601 datetime string |
+| `key` | TEXT UNIQUE | Full S3 object key |
+| `name` | TEXT | File basename; within one (collection, title) group duplicates get an `_<md5(key)[..8]>` suffix |
+| `name_sort` | TEXT | Natural sort key of `name` |
+| `extension` | TEXT | Lowercased extension (`txt` or `md`) |
+| `size` | INTEGER | Size in bytes |
+| `last_modified` | INTEGER | Unix milliseconds; never earlier than `creation_date` |
+| `last_modified_iso` | TEXT | ISO 8601 form of `last_modified` |
 | `content` | TEXT | Full file content |
-| `content_preview` | TEXT | First 500 characters of content |
-| `collection` | TEXT | Collection name from metadata |
-| `title` | TEXT | Title from metadata |
-| `creation_date` | INTEGER | Unix timestamp from metadata |
-| `creation_date_iso` | TEXT | ISO 8601 creation date |
+| `content_preview` | TEXT | First 500 characters |
+| `collection` | TEXT | From `metadata.json` |
+| `collection_sort` | TEXT | Natural sort key of `collection` |
+| `title` | TEXT | From `metadata.json` |
+| `title_sort` | TEXT | Natural sort key of `title` (or of the untitled placeholder) |
+| `creation_date` | INTEGER | Unix milliseconds, from `metadata.json` or else S3's last modified |
+| `creation_date_iso` | TEXT | `creation_date` as written in `metadata.json`, or the ISO form of the fallback |
+
+A natural sort key pads every run of digits to 10 digits and lowercases the text, so `Episode 2` sorts before `Episode 10`. They are computed when a document is written, so name sorting is a plain `ORDER BY`.
 
 #### `documents_fts`
 
-FTS5 virtual table for full-text search, automatically synchronized with `documents` via triggers.
-
-**Indexed columns:** `name`, `content`, `collection`, `title`
-
-**Tokenizer:** Porter stemmer with unicode61 support
+FTS5 table over `content` (external content `documents`), `trigram` tokenizer, which makes substring `LIKE` matches fast, CJK included. Triggers on `documents` keep it in step on insert, update and delete. Documents are written with `INSERT … ON CONFLICT(key) DO UPDATE`, so a re-crawled file is updated in place and its FTS entry with it.
 
 #### `schema_version`
 
-Tracks schema version across reindexes.
-
-| Column | Type | Description |
-|--------|------|-------------|
-| `id` | INTEGER PRIMARY KEY | Always 1 (single row) |
-| `version` | INTEGER | Current schema version |
+One row (`id = 1`) holding the schema version the index was built with. Kept across reindexes; a full reindex writes the current version when it completes.
 
 #### `sync_status`
 
-Tracks incremental sync state. Preserved across restarts, cleared on full reindex.
+| Column | Type | Description |
+|--------|------|-------------|
+| `id` | INTEGER PRIMARY KEY | Always 1 |
+| `last_source_timestamp` | INTEGER | Newest manifest `chapter_updated_date` the index has caught up to, Unix seconds |
+| `last_synced_at` | INTEGER | When that was recorded, Unix milliseconds |
+| `needs_full_reindex` | INTEGER | 1 when a sync found the index too far behind |
+
+Dropped and recreated (empty) at the start of every full reindex.
+
+#### `job_state`
+
+The job queue between the two processes; one row (`id = 1`), kept across reindexes.
 
 | Column | Type | Description |
 |--------|------|-------------|
-| `id` | INTEGER PRIMARY KEY | Always 1 (single row) |
-| `last_source_timestamp` | INTEGER | Max `chapter_updated_date` in Unix seconds |
-| `last_synced_at` | INTEGER | `Date.now()` in milliseconds when last sync ran |
+| `requested` | TEXT | `reindex` or `sync` queued by the server, or NULL |
+| `running` | TEXT | The job the runner is running, or NULL |
+| `progress_current` / `progress_total` | INTEGER | Reindex progress, in files |
+| `last_result` | TEXT | JSON outcome of the last full reindex |
+| `runner_heartbeat_ms` | INTEGER | Last runner heartbeat, Unix milliseconds |
 
-### Indexes
+The server only sets `requested`, and only while nothing is requested or running and the heartbeat is fresh; the runner moves it to `running`, and clears `running` when the job ends (and on its own start-up and exit).
 
-- `idx_documents_key` - On `key` for fast lookups
-- `idx_documents_creation_date` - On `creation_date` DESC for sorting recent items
-- `idx_documents_collection_title_name` - **UNIQUE** on `(collection, title, name)` - prevents duplicate filenames within collection+title
-- `idx_documents_collection_creation_date` - On `(collection, creation_date DESC)`
-- `idx_documents_extension_creation_date` - On `(extension, creation_date DESC)`
+### When the index must be rebuilt
 
-### Triggers
+Every `/api/app` route except the reindex ones answers `503 {"error": "Reindex required", "needsReindex": true}` while any of these holds:
 
-The FTS table stays in sync with the documents table automatically via triggers:
-
-- `documents_ai` (AFTER INSERT) - Syncs `name`, `content`, `collection`, `title` to FTS table
-- `documents_ad` (AFTER DELETE) - Syncs deletes from FTS table
-- `documents_au` (AFTER UPDATE) - Syncs updates to FTS table
+- `schema_version` is missing or not the version this build expects (a fresh database, or an upgrade that changed the schema; bump `SCHEMA_VERSION` in `src/db.rs` for that);
+- `sync_status` has no row, as during a full reindex, or after one that did not finish;
+- `needs_full_reindex` is set.
 
 ## Reindex Flow
 
-The reindex process rebuilds the search index from S3 storage. It runs asynchronously via the job runner service.
+A full reindex starts from the UI (`POST /api/app/search/reindex`), runs in the job runner, and takes these steps:
 
-### Triggering a Reindex
-
-1. **Via API:** `POST /api/app/search/reindex` on the main server (port 3000)
-2. **Direct:** `POST /reindex` on the job runner (port 3001)
-
-### Reindex Steps
-
-1. **Clear Database**
-   - Drops triggers, FTS table, and documents table
-   - Recreates all tables and indexes atomically
-   - Preserves `schema_version` table
-
-2. **List S3 Objects**
-   - Fetches complete file listing from S3 bucket
-
-3. **Filter Indexable Files**
-   - Only `.txt` and `.md` files are processed
-   - If `S3_INDEX_PREFIX` is set, only files under that prefix are considered
-
-4. **Group by Folder**
-   - Files are organized by their directory path
-
-5. **Fetch Metadata (Parallel)**
-   - For each unique folder, looks for `metadata.json`
-   - Up to 10 concurrent metadata fetches
-   - 30-second timeout per file
-   - Results are cached to avoid redundant fetches
-   - **Files in folders without `metadata.json` are skipped**
-
-6. **Process Each File (Batched)**
-   - Fetches full content from S3 (30-second timeout)
-   - Extracts first 500 characters as preview
-   - Merges with folder metadata if available
-   - Processes in batches of 100 files
-
-7. **Insert Documents**
-   - Bulk inserts in batches of 100
-
-8. **Update Schema Version**
-   - Sets schema version to mark reindex complete
+1. **Clear**: drop and recreate `documents`, `documents_fts`, their triggers and `sync_status` in one transaction. From here the API answers 503 until step 8.
+2. **List** every object under `S3_INDEX_PREFIX`.
+3. **Filter** to `.txt` and `.md` keys.
+4. **Group by folder** and fetch each folder's `metadata.json`, 10 at a time. Folders without a valid one are skipped (counted in `skipped`).
+5. **Fetch** each remaining file (30-second timeout per object; invalid UTF-8 is replaced) and build its row, with collection, title and dates from the metadata.
+6. **Write** in transactions of 100 documents, updating progress every 10 files.
+7. **Deduplicate** names within each (collection, title) group.
+8. **Finish**: write the schema version, clear `needs_full_reindex`, and set `last_source_timestamp` to the newest entry of the timestamp manifest, if there is one.
 
 ### Status Tracking
 
-The reindex status can be checked via `GET /api/app/search/reindex/status`:
+`GET /api/app/search/reindex/status`:
 
 ```json
 {
   "running": true,
-  "progress": {
-    "current": 150,
-    "total": 500
-  },
+  "syncing": false,
+  "progress": { "current": 150, "total": 500 },
   "lastResult": {
     "success": true,
-    "totalFiles": 500,
-    "indexedFiles": 480,
-    "skippedFiles": 20,
-    "errorCount": 0,
+    "total": 500,
+    "indexed": 480,
+    "skipped": 20,
+    "errors": 0,
     "completedAt": "2024-01-15T10:30:00.000Z"
-  }
+  },
+  "runnerAlive": true
 }
 ```
 
+`running` and `syncing` are true from the moment a job is queued, so the UI's overlay appears straight away. `runnerAlive` is false once the runner's heartbeat is over 10 seconds old; a job still marked active then belongs to a runner that stopped, so the UI drops the overlay, says the runner stopped, and keeps polling until a runner comes back. `total` counts indexable files, `skipped` those in folders without valid metadata, `errors` files that could not be fetched or stored.
+
 ## Incremental Sync
 
-The job runner supports incremental sync to update only changed entries without a full reindex. This is controlled by a timestamp manifest file in S3.
+The job runner checks for updated entries every `SYNC_EVERY` (default 15 minutes, the first check 5 seconds after start-up; `off` disables it), and whenever the UI's **Sync** button is clicked.
 
 ### How It Works
 
-1. **Periodic Check** - The job runner checks for updates at a configurable interval (default: 15 minutes)
-2. **Fetch Manifest** - Reads `{S3_INDEX_PREFIX}/timestamp_v1.json` from S3
-   - If `S3_INDEX_PREFIX` is not set, defaults to `timestamp_v1.json` at the bucket root
-3. **Compare Timestamps** - Compares each entry's `chapter_updated_date` against the stored `last_source_timestamp`
-4. **Partial Reindex** - Only entries with timestamps >= the stored timestamp are reindexed
-5. **Update Timestamp** - On success (no errors), stores the max timestamp for future comparisons
+1. **Skip** if the index needs a full reindex.
+2. **Fetch** `{S3_INDEX_PREFIX}timestamp_v1.json` (a `/` is inserted if the prefix lacks one). No manifest: nothing to do.
+3. **Filter** entries to those whose `storage_prefix` starts with `S3_INDEX_PREFIX`.
+4. **Compare**: if `last_source_timestamp` is unset or older than the earliest entry, the index can't catch up incrementally; set `needs_full_reindex`.
+5. **Re-crawl** every entry updated at or after `last_source_timestamp` (equal ones again, in case several share that second), the same way a reindex does but without clearing anything.
+6. **Advance** `last_source_timestamp` to the newest re-crawled entry, only if there were no errors, so failures are retried next time.
+
+Sync does not delete documents whose files were removed from S3; a full reindex does.
 
 ### Timestamp Manifest Format
 
@@ -174,34 +161,16 @@ The manifest file `{S3_INDEX_PREFIX}/timestamp_v1.json` is a JSON array of entri
 | `storage_prefix` | string | S3 path prefix to reindex |
 | `chapter_updated_date` | string | ISO 8601 datetime of last update |
 
+
 ### Sync Behavior
 
 | Scenario | Behavior |
 |----------|----------|
-| Manifest missing | Logs info, skips sync |
-| Invalid JSON | Throws error, skips sync |
-| DB timestamp is null | Sets `needsFullReindex` flag, blocks API |
-| DB timestamp < earliest manifest entry | Sets `needsFullReindex` flag, blocks API |
-| Sync errors during partial reindex | Timestamp not updated, failed entries retry next sync |
-| Reindex or sync already running | Skips (mutual exclusion) |
-
-### Sync Status
-
-Check sync status via `GET /sync/status` on the job runner (port 3001):
-
-```json
-{
-  "enabled": true,
-  "intervalS": 900,
-  "lastSourceTimestamp": 1705315800,
-  "lastSyncedAt": 1705316000000,
-  "needsFullReindex": false
-}
-```
-
-### Full Reindex Required
-
-When the sync detects that the database is too far behind (timestamp is null or older than the earliest manifest entry), it sets `needsFullReindex` to true. This blocks the API (returns 503) until a full reindex is completed.
+| Manifest missing | Logged; nothing to do |
+| Invalid JSON or an unparseable date | Logged as a sync failure; nothing changes |
+| Index timestamp unset or older than the earliest entry | `needs_full_reindex` set; the API answers 503 until a reindex |
+| Errors while re-crawling | Timestamp not advanced; retried next sync |
+| A job already queued or running | The periodic check is skipped; a click gets `409` |
 
 ## Metadata JSON Format
 
@@ -230,7 +199,7 @@ Each folder in S3 can contain a `metadata.json` file that provides metadata for 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `type` | string | Yes | Must be `"transcribefoldermetadata"` |
-| `version` | number | Yes | Must be `1` |
+| `version` | number | Yes | Must be the number `1` (`1.0` too, not `"1"`) |
 | `collection` | string | Yes | Collection/category name |
 | `title` | string | Yes | Title for the folder's contents |
 | `creation_date` | string | No | ISO 8601 datetime, overrides S3 lastModified |
@@ -251,50 +220,72 @@ Each folder in S3 can contain a `metadata.json` file that provides metadata for 
 - Invalid dates are logged as warnings with fallback to S3 timestamp
 - Fetch timeouts (30 seconds) are logged as warnings
 
-## Environment Variables
 
-### S3 Configuration
+## Configuration
 
-| Variable | Required | Description |
-|----------|----------|-------------|
-| `S3_ENDPOINT` | Yes | S3-compatible endpoint URL |
-| `S3_ACCESS_KEY_ID` | Yes | S3 access key |
-| `S3_SECRET_ACCESS_KEY` | Yes | S3 secret key |
-| `S3_BUCKET` | Yes | S3 bucket name |
-| `S3_REGION` | No | S3 region (default: `us-east-1`) |
-| `S3_INDEX_PREFIX` | No | Only index files with keys starting with this prefix |
+Every setting is a command-line flag that also reads an environment variable; a `.env` in the working directory is loaded first. `mdviewer <command> --help` lists them.
 
-### Other Configuration
+### Both commands
 
-| Variable | Required | Description |
-|----------|----------|-------------|
-| `SQLITE_DB_PATH` | No | Path to SQLite database (default: `./data/search.sqlite`) |
-| `JOB_RUNNER_URL` | No | URL for job runner service (default: `http://localhost:3001`) |
+| Variable | Flag | Default | Description |
+|----------|------|---------|-------------|
+| `SQLITE_DB_PATH` | `--db` | `./data/search.sqlite` | The shared search index; its folder is created if missing |
+| `RUST_LOG` | | `info` | Log filter |
 
-### Authentication Configuration
+### `mdviewer server`
 
-| Variable | Required | Description |
-|----------|----------|-------------|
-| `AUTH_DISABLED` | No | Set to `true` to disable authentication (default: `false`) |
-| `AUTH_CREDENTIAL_B64` | Yes (when auth enabled) | Base64-encoded `username:bcryptHash` value (`bcryptHash` must be `$2a$`, `$2b$`, or `$2y$`) |
+| Variable | Flag | Default | Description |
+|----------|------|---------|-------------|
+| `BIND` | `--bind` | `:3000` | `HOST:PORT`, `:PORT` (every interface) or `[IPV6]:PORT` |
+| `AUTH_DISABLED` | `--auth-disabled` | off | `true` disables authentication; any value other than `y`/`yes`/`t`/`true`/`on`/`1` or `n`/`no`/`f`/`false`/`off`/`0` (case-insensitive; an empty one included) fails start-up |
+| `AUTH_CREDENTIAL_B64` | `--auth-credential-b64` | | Required unless auth is disabled: base64 of `username:bcryptHash` (`$2a$`, `$2b$` or `$2y$`) |
 
-### Sync Configuration
+### `mdviewer job-runner`
 
-| Variable | Required | Description |
-|----------|----------|-------------|
-| `SYNC_ENABLED` | No | Enable periodic sync checks (default: `true`, set to `false` to disable) |
-| `SYNC_CHECK_INTERVAL_S` | No | Interval between sync checks in seconds (default: `900` = 15 minutes). Must be a positive integer; invalid values cause startup failure. |
+| Variable | Flag | Default | Description |
+|----------|------|---------|-------------|
+| `S3_ENDPOINT` | `--s3-endpoint` | | S3-compatible endpoint URL (`https://` assumed without a scheme); path-style addressing |
+| `S3_BUCKET` | `--s3-bucket` | | Bucket holding the documents |
+| `S3_REGION` | `--s3-region` | `us-east-1` | |
+| `S3_ACCESS_KEY_ID` | `--s3-access-key-id` | | |
+| `S3_SECRET_ACCESS_KEY` | `--s3-secret-access-key` | | |
+| `S3_INDEX_PREFIX` | `--s3-index-prefix` | empty | Only index keys under this prefix |
+| `SYNC_EVERY` | `--sync-every` | `15m` | Periodic sync interval (`1h30m`, `15m`, `90s`), or `off` |
 
 ## API Endpoints
+
+Errors are JSON: `{"error": "..."}`. Unknown `/api` paths are JSON 404s; every other path serves the web UI.
 
 ### Document Operations
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| GET | `/api/app/documents/list` | List all documents (from database) |
-| GET | `/api/app/documents/recent` | List recent `.txt` and `.md` files |
-| GET | `/api/app/documents/download?key=<encoded>` | Download a file |
-| GET | `/api/app/documents/preview?key=<encoded>` | Preview `.txt` or `.md` file content |
+| GET | `/api/app/documents/list?limit&offset` | All documents by key |
+| GET | `/api/app/documents/browse?path&limit&offset` | Subfolders and files directly in a folder |
+| GET | `/api/app/documents/recent?type=all\|txt\|md&limit&offset` | Documents by last modified, newest first |
+| GET | `/api/app/documents/download?key=<base64url>` | Download a file |
+| GET | `/api/app/documents/preview?key=<base64url>` | Content and metadata of a `.txt` or `.md` file |
+
+### Collection Operations
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | `/api/app/collections?sortBy=name\|date&sortOrder=asc\|desc&limit&offset` | Collections |
+| GET | `/api/app/collections/:collection` | Titles in a collection; untitled documents group under `__NO_TITLE_e4f7b2c9__` |
+| GET | `/api/app/collections/:collection/documents/:title` | Documents with that title (`__NO_TITLE_e4f7b2c9__` for untitled) |
+
+### Search and Job Operations
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | `/api/app/search?q=<query>&limit&offset` | Case-insensitive substring search over content, names, titles and collections; `_formatted` holds HTML-escaped text with `<mark>` around matches |
+| POST | `/api/app/search/reindex` | Queue a full reindex: `200`, `409` when a job is queued or running, `503` when no job runner is alive |
+| GET | `/api/app/search/reindex/status` | Job status (see [Status Tracking](#status-tracking)) |
+| POST | `/api/app/search/sync` | Queue a sync; same answers as reindex |
+| GET | `/api/app/search/stats` | `{"numberOfDocuments": n, "isIndexing": bool}` |
+| GET | `/api/health` | `{"status": "ok"}`, without authentication |
+
+`limit` defaults to 20 for search, 100 for the document list and 50 elsewhere, and is capped at 100; `offset` is capped at 10,000.
 
 ### Authentication Operations
 
@@ -463,11 +454,11 @@ Authentication uses an opaque session token stored in an HTTP cookie.
 | Field | Value |
 |-------|-------|
 | Cookie name | `mdviewer_session` |
-| Value format | Opaque UUID token (server-generated) |
+| Value format | Opaque random token (64 hex characters) |
 | `HttpOnly` | `true` |
 | `SameSite` | `Strict` |
 | `Path` | `/` |
-| `Secure` | Added only when request is HTTPS (`req.secure` or `x-forwarded-proto=https`) |
+| `Secure` | Added only when a proxy reports HTTPS (`x-forwarded-proto: https`) |
 
 #### Session Lifetime
 
@@ -475,7 +466,7 @@ Authentication uses an opaque session token stored in an HTTP cookie.
 |----------|-------|
 | Session TTL | 24 hours |
 | Expiration model | Sliding expiration (TTL refreshes on each authenticated request) |
-| Expired-session purge interval | 1 hour |
+| Expired-session purge | Whenever a session is created |
 | Persistence | In-memory only (server restart invalidates all sessions) |
 
 #### Logout and Invalidation
@@ -496,7 +487,7 @@ Authentication uses an opaque session token stored in an HTTP cookie.
 }
 ```
 
-- Job-runner endpoints on port `3001` (for example `/reindex`, `/status`, `/sync`, `/sync/status`, etc.) are intended for internal-only service-to-service access and should not be exposed publicly.
+- The job runner has no network endpoints; it only reads and writes the shared database.
 
 #### Login Rate Limiting
 
@@ -504,60 +495,3 @@ Authentication uses an opaque session token stored in an HTTP cookie.
   - Maximum attempts: 5
   - Window: 60 seconds
 - Exceeding the limit returns `429 Too Many Requests`.
-
-### Search Operations
-
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| GET | `/api/app/search?q=<query>` | Search indexed files |
-| POST | `/api/app/search/reindex` | Trigger full reindex |
-| GET | `/api/app/search/reindex/status` | Check reindex status |
-| GET | `/api/app/search/stats` | Get index statistics |
-
-### Sync Operations (Job Runner - port 3001)
-
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| GET | `/sync/status` | Check sync status and configuration (internal-only; do not expose publicly) |
-
-### Notes
-
-- File keys are base64url encoded in API requests
-- The main server runs on port 3000 (configurable)
-- The job runner runs on port 3001 (configurable via `JOB_RUNNER_URL`)
-
-## Data Flow
-
-```
-S3 Storage
-├── {S3_INDEX_PREFIX}/
-│   ├── timestamp_v1.json  (sync manifest)
-│   └── folder/
-│       ├── file.txt
-│       ├── file.md
-│       └── metadata.json
-│
-├──→ Full Reindex (on demand)
-│   ├── List all S3 objects
-│   ├── Filter .txt/.md files
-│   ├── Group by folder
-│   ├── Fetch metadata.json per folder
-│   ├── Fetch file content
-│   ├── Clear and rebuild database
-│   └── Set sync timestamp from manifest
-│
-└──→ Incremental Sync (periodic)
-    ├── Fetch timestamp_v1.json
-    ├── Compare with stored timestamp
-    ├── Reindex only updated prefixes
-    └── Update stored timestamp
-        │
-        └──→ Database
-            ├── documents (main table)
-            ├── documents_fts (search index)
-            ├── schema_version
-            └── sync_status
-
-API Queries
-└──→ FTS5 search with highlighted results
-```

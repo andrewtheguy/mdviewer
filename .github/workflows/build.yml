@@ -1,0 +1,218 @@
+name: Release (Manual)
+
+on:
+  workflow_dispatch:
+
+# The tag comes from Cargo.toml inside the run, so serialize all releases: a
+# queued run then sees the tag the previous one created and stops.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  GHCR_IMAGE: ghcr.io/andrewtheguy/mdviewer
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      is_prerelease: ${{ steps.version.outputs.is_prerelease }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Determine and validate version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          VERSION=$(grep -m1 '^version = ' Cargo.toml | sed 's/version = "\(.*\)"/\1/')
+          if [ -z "$VERSION" ]; then
+            echo "Could not determine version from Cargo.toml" >&2
+            exit 1
+          fi
+
+          TAG="v${VERSION}"
+          echo "Release tag: ${TAG}"
+
+          if gh api "repos/${GH_REPO}/git/ref/tags/${TAG}" >/dev/null 2>&1; then
+            echo "Tag ${TAG} already exists. Bump the version in Cargo.toml before releasing." >&2
+            exit 1
+          fi
+
+          IS_PRERELEASE="false"
+          if [ "$GITHUB_REF_NAME" != "main" ]; then
+            IS_PRERELEASE="true"
+          fi
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+
+  # Built once and embedded by every target via MDVIEWER_PREBUILT_FRONTEND.
+  build-frontend:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+
+      - name: Install frontend dependencies
+        run: cd frontend && bun install --frozen-lockfile
+
+      - name: Build frontend
+        run: cd frontend && bun run build
+
+      - name: Upload frontend
+        uses: actions/upload-artifact@v7
+        with:
+          name: frontend-dist
+          path: frontend/dist
+
+  build-linux:
+    needs: [prepare, build-frontend]
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Download frontend
+        uses: actions/download-artifact@v8
+        with:
+          name: frontend-dist
+          path: tmp/frontend-dist
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang mold pkg-config
+
+      - name: Build
+        env:
+          MDVIEWER_PREBUILT_FRONTEND: tmp/frontend-dist
+        run: cargo build --release --locked
+
+      - name: Rename binary
+        run: mv target/release/mdviewer target/release/mdviewer-linux-${{ matrix.arch }}
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: mdviewer-linux-${{ matrix.arch }}
+          path: target/release/mdviewer-linux-${{ matrix.arch }}
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push Docker image (using pre-built binary)
+        run: |
+          TAG=${{ needs.prepare.outputs.tag }}
+          # Copy binary to build context root for Dockerfile
+          cp target/release/mdviewer-linux-${{ matrix.arch }} mdviewer
+          docker build --target runtime-prebuilt -t ${{ env.GHCR_IMAGE }}:${TAG}-${{ matrix.arch }} .
+          docker push ${{ env.GHCR_IMAGE }}:${TAG}-${{ matrix.arch }}
+
+  build-macos:
+    needs: [prepare, build-frontend]
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Download frontend
+        uses: actions/download-artifact@v8
+        with:
+          name: frontend-dist
+          path: tmp/frontend-dist
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        env:
+          MDVIEWER_PREBUILT_FRONTEND: tmp/frontend-dist
+        run: cargo build --release --locked
+
+      - name: Rename binary
+        run: mv target/release/mdviewer target/release/mdviewer-macos-arm64
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: mdviewer-macos-arm64
+          path: target/release/mdviewer-macos-arm64
+
+  release:
+    needs: [prepare, build-linux, build-macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          pattern: mdviewer-*
+          merge-multiple: true
+
+      - name: Create release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ needs.prepare.outputs.tag }}
+          files: artifacts/*
+          generate_release_notes: true
+          prerelease: ${{ needs.prepare.outputs.is_prerelease == 'true' }}
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push multi-arch manifest
+        run: |
+          TAG=${{ needs.prepare.outputs.tag }}
+          docker manifest create ${{ env.GHCR_IMAGE }}:${TAG} \
+            ${{ env.GHCR_IMAGE }}:${TAG}-x86_64 \
+            ${{ env.GHCR_IMAGE }}:${TAG}-arm64
+          docker manifest push ${{ env.GHCR_IMAGE }}:${TAG}
+
+          # Only tag as latest on non-prerelease (main branch) builds
+          if [ "${{ needs.prepare.outputs.is_prerelease }}" = "false" ]; then
+            docker manifest create ${{ env.GHCR_IMAGE }}:latest \
+              ${{ env.GHCR_IMAGE }}:${TAG}-x86_64 \
+              ${{ env.GHCR_IMAGE }}:${TAG}-arm64
+            docker manifest push ${{ env.GHCR_IMAGE }}:latest
+          fi

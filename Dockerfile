@@ -1,43 +1,70 @@
 # Build stage
-FROM node:24-alpine AS builder
-WORKDIR /app
+FROM rust:1.98-slim-trixie AS builder
+ARG TARGETARCH
 
-# Install build dependencies for better-sqlite3
-RUN apk add --no-cache python3 make g++
+# Install build dependencies and bun
+RUN apt-get update && apt-get install -y \
+    build-essential \
+    clang \
+    mold \
+    pkg-config \
+    curl \
+    unzip \
+    && curl -fsSL https://bun.sh/install | bash \
+    && rm -rf /var/lib/apt/lists/*
 
-# Copy package files
-COPY package.json package-lock.json ./
+ENV PATH="/root/.bun/bin:${PATH}"
 
-# Install all dependencies (including devDependencies for build)
-RUN npm ci
+WORKDIR /build
 
-# Copy source files
 COPY . .
 
-# Build frontend
-RUN npm run build
+RUN cd frontend && bun install --frozen-lockfile
 
-# Production stage
-FROM node:24-alpine AS runner
-WORKDIR /app
+# Build the release binary (build.rs builds and embeds the frontend) with architecture-specific cache mounts
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-v2-${TARGETARCH} \
+    --mount=type=cache,target=/build/target,id=cargo-target-v2-${TARGETARCH} \
+    cargo build --release --locked && \
+    cp target/release/mdviewer /mdviewer
 
-# Copy package files
-COPY package.json package-lock.json ./
+# Shared runtime base: CA roots for S3 over HTTPS, tini as PID 1, and a
+# non-root user owning /data, where the search index lives.
+FROM debian:trixie-slim AS runtime-base
 
-# Install build dependencies, compile native modules, then remove build tools
-RUN apk add --no-cache --virtual .build-deps python3 make g++ \
-    && npm ci --omit=dev \
-    && apk del .build-deps
+LABEL org.opencontainers.image.source=https://github.com/andrewtheguy/mdviewer
 
-# Copy built frontend from builder
-COPY --from=builder /app/dist ./dist
+RUN apt-get update && apt-get install -y \
+    ca-certificates \
+    tini \
+    && rm -rf /var/lib/apt/lists/*
 
-# Copy source files needed for runtime
-COPY src ./src
-COPY tsconfig.json ./
+ARG APP_UID=1000
+ARG APP_GID=1000
+RUN groupadd --system --gid ${APP_GID} app && \
+    useradd --system --uid ${APP_UID} --gid app --create-home --home-dir /home/app --shell /usr/sbin/nologin app && \
+    install -d -m 700 -o app -g app /data
 
-ENV NODE_ENV=production
+USER app
+WORKDIR /home/app
+
+# Shared by `server` and `job-runner`, which must see the same volume.
+ENV SQLITE_DB_PATH=/data/search.sqlite
 
 EXPOSE 3000
 
-CMD ["npm", "run", "start"]
+VOLUME ["/data"]
+
+ENTRYPOINT ["/usr/bin/tini", "--"]
+# The job runner is the same image: `mdviewer job-runner`.
+CMD ["mdviewer", "server", "--bind", ":3000"]
+
+# Runtime stage for pre-built binary (used by CI to avoid double build)
+FROM runtime-base AS runtime-prebuilt
+
+# Binary must be passed via build context
+COPY mdviewer /usr/local/bin/mdviewer
+
+# Runtime stage - minimal image for container deployment (builds from source)
+FROM runtime-base AS runtime
+
+COPY --from=builder /mdviewer /usr/local/bin/mdviewer

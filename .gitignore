@@ -1,36 +1,25 @@
-# dependencies (bun install)
-node_modules
+/target
+tmp/
 
-# output
-out
-dist
-*.tgz
+# Search index (default SQLITE_DB_PATH)
+data/
 
-# code coverage
-coverage
-*.lcov
-
-# logs
-logs
-_.log
-report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
-
-# dotenv environment variable files
-.env
-.env.development.local
-.env.test.local
-.env.production.local
-.env.local
-
-# caches
-.eslintcache
-.cache
+# Node / frontend
+node_modules/
+frontend/dist/
+*.local
 *.tsbuildinfo
 
-# IntelliJ based IDEs
+# Env
+.env
+.env.local
+.env.*.local
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
 .idea
-
-# Finder (MacOS) folder config
 .DS_Store
+*.sw?
 
-data/
+.claude/settings.local.json
