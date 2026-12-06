@@ -2,6 +2,9 @@ import { useState, useEffect, useLayoutEffect, useCallback, useRef } from "react
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import Markdown from "react-markdown";
+import remarkCjkFriendly from "remark-cjk-friendly";
+import remarkCjkFriendlyGfmStrikethrough from "remark-cjk-friendly-gfm-strikethrough";
+import remarkGfm from "remark-gfm";
 import { SearchBar } from "@/components/SearchBar";
 import { SearchResults } from "@/components/SearchResults";
 import { RecentFiles } from "@/components/RecentFiles";
@@ -30,6 +33,10 @@ import {
   getPageFromURL,
   getTypeFilterFromURL,
 } from "@/hooks";
+
+// GFM (tables, task lists, strikethrough, autolinks), plus the CJK-friendly emphasis rules so
+// `**備註：**錄音` closes its bold. The CJK plugins must come after remark-gfm.
+const REMARK_PLUGINS = [remarkGfm, remarkCjkFriendly, remarkCjkFriendlyGfmStrikethrough];
 
 interface DocumentViewerProps {
   onLogout: () => Promise<void>;
@@ -692,7 +699,7 @@ export function DocumentViewer({ onLogout, onUnauthorized }: DocumentViewerProps
                   </div>
                 ) : isMarkdown(preview.previewFile) ? (
                   <div className="prose prose-neutral dark:prose-invert max-w-none prose-ul:list-disc prose-ol:list-decimal prose-li:my-1">
-                    <Markdown>{preview.previewContent}</Markdown>
+                    <Markdown remarkPlugins={REMARK_PLUGINS}>{preview.previewContent}</Markdown>
                   </div>
                 ) : (
                   <pre className="font-mono text-sm whitespace-pre-wrap break-words">

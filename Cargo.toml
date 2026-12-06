@@ -1,6 +1,6 @@
 [package]
 name = "mdviewer"
-version = "0.0.8"
+version = "0.0.9"
 edition = "2024"
 description = "Markdown/text viewer with full-text search over documents stored in S3"
 license = "MIT"

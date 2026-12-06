@@ -122,7 +122,7 @@ cd frontend && bun run lint && bun run typecheck
 
 - **Backend**: Rust, [axum](https://github.com/tokio-rs/axum), [sqlx](https://github.com/launchbadge/sqlx) (SQLite FTS5), [aws-sdk-s3](https://github.com/awslabs/aws-sdk-rust)
 - **Frontend**: React 19, Tailwind CSS, shadcn/ui, built with Vite and [Bun](https://bun.sh/)
-- **Markdown**: react-markdown with @tailwindcss/typography
+- **Markdown**: react-markdown with remark-gfm and remark-cjk-friendly, styled by @tailwindcss/typography
 - **End-to-end tests**: [Silo](https://github.com/pgsty/silo) S3 server
 
 ## Documentation
