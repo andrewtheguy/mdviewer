@@ -35,7 +35,7 @@ pub struct ServerArgs {
     pub bind: String,
 
     /// Turn authentication off entirely; the variable must be a clear
-    /// true/false (true, yes, on, 1 / false, no, off, 0), so a typo fails
+    /// true/false (y, yes, t, true, on, 1 / n, no, f, false, off, 0), so a typo fails
     /// start-up instead of turning authentication off
     #[arg(long, env = "AUTH_DISABLED", value_parser = BoolishValueParser::new())]
     pub auth_disabled: bool,

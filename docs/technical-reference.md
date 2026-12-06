@@ -237,7 +237,7 @@ Every setting is a command-line flag that also reads an environment variable; a 
 | Variable | Flag | Default | Description |
 |----------|------|---------|-------------|
 | `BIND` | `--bind` | `:3000` | `HOST:PORT`, `:PORT` (every interface) or `[IPV6]:PORT` |
-| `AUTH_DISABLED` | `--auth-disabled` | off | `true` disables authentication; any value other than `true`/`yes`/`on`/`1` or `false`/`no`/`off`/`0` (an empty one included) fails start-up |
+| `AUTH_DISABLED` | `--auth-disabled` | off | `true` disables authentication; any value other than `y`/`yes`/`t`/`true`/`on`/`1` or `n`/`no`/`f`/`false`/`off`/`0` (case-insensitive; an empty one included) fails start-up |
 | `AUTH_CREDENTIAL_B64` | `--auth-credential-b64` | | Required unless auth is disabled: base64 of `username:bcryptHash` (`$2a$`, `$2b$` or `$2y$`) |
 
 ### `mdviewer job-runner`

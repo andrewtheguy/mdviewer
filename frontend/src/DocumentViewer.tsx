@@ -362,6 +362,10 @@ export function DocumentViewer({ onLogout, onUnauthorized }: DocumentViewerProps
           onUnauthorized();
           return;
         }
+        // An error body is not a status: keep the current state and keep polling
+        if (!response.ok) {
+          throw new Error(`status check failed with ${response.status}`);
+        }
         const data: { running: boolean; syncing: boolean; runnerAlive: boolean } =
           await response.json();
         // A job the runner stopped working on no longer blocks the (still readable) index
