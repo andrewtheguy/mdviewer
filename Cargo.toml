@@ -1,6 +1,6 @@
 [package]
 name = "mdviewer"
-version = "0.0.9"
+version = "0.0.10"
 edition = "2024"
 description = "Markdown/text viewer with full-text search over documents stored in S3"
 license = "MIT"
@@ -9,6 +9,8 @@ license = "MIT"
 axum = { version = "0.8", features = ["macros"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net", "sync", "time"] }
 futures = "0.3"
+# IPV6_V6ONLY on the server's listening socket, which tokio does not expose.
+socket2 = "0.6"
 aws-sdk-s3 = "1"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "derive"] }
 serde = { version = "1", features = ["derive"] }

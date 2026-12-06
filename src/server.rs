@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -12,7 +12,7 @@ use log::info;
 use crate::api;
 use crate::assets;
 use crate::auth::{self, Auth, parse_credential};
-use crate::cli::ServerArgs;
+use crate::cli::{Bind, ServerArgs};
 use crate::db::Db;
 use crate::error::AppError;
 
@@ -81,9 +81,7 @@ pub async fn run(args: ServerArgs) -> anyhow::Result<()> {
         db: db.clone(),
         auth: Arc::new(Auth::new(credential)),
     };
-    let listener = tokio::net::TcpListener::bind(&args.bind)
-        .await
-        .with_context(|| format!("failed to bind to {}", args.bind))?;
+    let listener = listen(&args.bind).await?;
     info!("mdviewer running at http://{}", listener.local_addr()?);
     let result = axum::serve(
         listener,
@@ -94,6 +92,35 @@ pub async fn run(args: ServerArgs) -> anyhow::Result<()> {
     .context("server error");
     db.close().await;
     result
+}
+
+async fn listen(bind: &Bind) -> anyhow::Result<tokio::net::TcpListener> {
+    match bind {
+        Bind::Addr(addr) => tokio::net::TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("failed to bind to {addr}")),
+        Bind::AnyInterface(port) => match listen_dual_stack(*port) {
+            Ok(listener) => Ok(listener),
+            Err(err) => {
+                log::warn!("cannot listen on [::]:{port} ({err}); falling back to IPv4 only");
+                let addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, *port));
+                tokio::net::TcpListener::bind(addr)
+                    .await
+                    .with_context(|| format!("failed to bind to {addr}"))
+            }
+        },
+    }
+}
+
+/// `[::]:port` with `IPV6_V6ONLY` off, so it takes IPv4 connections too
+/// whatever the OS default is.
+fn listen_dual_stack(port: u16) -> std::io::Result<tokio::net::TcpListener> {
+    let socket = tokio::net::TcpSocket::new_v6()?;
+    socket2::SockRef::from(&socket).set_only_v6(false)?;
+    #[cfg(unix)]
+    socket.set_reuseaddr(true)?;
+    socket.bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)))?;
+    socket.listen(1024)
 }
 
 pub async fn shutdown_signal() {

@@ -1909,7 +1909,7 @@ dependencies = [
 
 [[package]]
 name = "mdviewer"
-version = "0.0.9"
+version = "0.0.10"
 dependencies = [
  "anyhow",
  "aws-sdk-s3",
@@ -1932,6 +1932,7 @@ dependencies = [
  "rust-embed",
  "serde",
  "serde_json",
+ "socket2 0.6.5",
  "sqlx",
  "tempfile",
  "thiserror",
