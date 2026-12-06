@@ -236,7 +236,7 @@ Every setting is a command-line flag that also reads an environment variable; a 
 
 | Variable | Flag | Default | Description |
 |----------|------|---------|-------------|
-| `BIND` | `--bind` | `:3000` | `HOST:PORT`, `:PORT` (every interface) or `[IPV6]:PORT` |
+| `BIND` | `--bind` | `:3000` | `HOST:PORT`, `:PORT` or `[IPV6]:PORT`. `:PORT` listens on every interface, IPv4 and IPv6 (`[::]` dual-stack, falling back to `0.0.0.0` where IPv6 is unavailable); `0.0.0.0:PORT` is IPv4 only, `[::]:PORT` follows the OS's `IPV6_V6ONLY` default |
 | `AUTH_DISABLED` | `--auth-disabled` | off | `true` disables authentication; any value other than `y`/`yes`/`t`/`true`/`on`/`1` or `n`/`no`/`f`/`false`/`off`/`0` (case-insensitive; an empty one included) fails start-up |
 | `AUTH_CREDENTIAL_B64` | `--auth-credential-b64` | | Required unless auth is disabled: base64 of `username:bcryptHash` (`$2a$`, `$2b$` or `$2y$`) |
 

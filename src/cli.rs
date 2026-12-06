@@ -30,9 +30,10 @@ pub enum Commands {
 
 #[derive(Args)]
 pub struct ServerArgs {
-    /// Address to bind: HOST:PORT, :PORT (every interface) or [IPV6]:PORT
+    /// Address to bind: HOST:PORT, :PORT (every interface, IPv4 and IPv6) or
+    /// [IPV6]:PORT
     #[arg(long, env = "BIND", default_value = ":3000", value_parser = parse_bind)]
-    pub bind: String,
+    pub bind: Bind,
 
     /// Turn authentication off entirely; the variable must be a clear
     /// true/false (y, yes, t, true, on, 1 / n, no, f, false, off, 0), so a typo fails
@@ -158,9 +159,17 @@ fn parse_duration(s: &str) -> Result<Duration, String> {
     Ok(Duration::from_secs(total_secs))
 }
 
-/// `HOST:PORT`, `:PORT` or `[IPV6]:PORT`, normalized to what
-/// `TcpListener::bind` takes.
-fn parse_bind(s: &str) -> Result<String, String> {
+/// Where the server listens.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Bind {
+    /// `:PORT`: every interface, IPv4 and IPv6.
+    AnyInterface(u16),
+    /// `HOST:PORT` or `[IPV6]:PORT`, as `TcpListener::bind` takes it.
+    Addr(String),
+}
+
+/// `HOST:PORT`, `:PORT` or `[IPV6]:PORT`.
+fn parse_bind(s: &str) -> Result<Bind, String> {
     let s = s.trim();
     let (host, port) = if let Some(rest) = s.strip_prefix('[') {
         let (host, port) = rest
@@ -176,13 +185,16 @@ fn parse_bind(s: &str) -> Result<String, String> {
                 "invalid bind address \"{s}\": IPv6 must use brackets, e.g. [::1]:3000"
             ));
         }
-        let host = if host.is_empty() { "0.0.0.0" } else { host };
         (host.to_string(), port)
     };
     let port: u16 = port
         .parse()
         .map_err(|_| format!("invalid bind address \"{s}\": bad port"))?;
-    Ok(format!("{host}:{port}"))
+    Ok(if host.is_empty() {
+        Bind::AnyInterface(port)
+    } else {
+        Bind::Addr(format!("{host}:{port}"))
+    })
 }
 
 #[cfg(test)]
@@ -197,10 +209,15 @@ mod tests {
 
     #[test]
     fn bind_forms() {
-        assert_eq!(parse_bind(":3000").unwrap(), "0.0.0.0:3000");
-        assert_eq!(parse_bind("127.0.0.1:8080").unwrap(), "127.0.0.1:8080");
-        assert_eq!(parse_bind("localhost:0").unwrap(), "localhost:0");
-        assert_eq!(parse_bind("[::1]:3000").unwrap(), "[::1]:3000");
+        let addr = |a: &str| Bind::Addr(a.to_string());
+        assert_eq!(parse_bind(":3000").unwrap(), Bind::AnyInterface(3000));
+        assert_eq!(
+            parse_bind("127.0.0.1:8080").unwrap(),
+            addr("127.0.0.1:8080")
+        );
+        assert_eq!(parse_bind("localhost:0").unwrap(), addr("localhost:0"));
+        assert_eq!(parse_bind("[::1]:3000").unwrap(), addr("[::1]:3000"));
+        assert_eq!(parse_bind("[::]:3000").unwrap(), addr("[::]:3000"));
         for bad in ["3000", "::1:3000", "host:abc", "[::1]", ":99999"] {
             assert!(parse_bind(bad).is_err(), "{bad}");
         }
@@ -232,6 +249,6 @@ mod tests {
             panic!("expected server");
         };
         assert!(!args.auth_disabled);
-        assert_eq!(args.bind, "0.0.0.0:3000");
+        assert_eq!(args.bind, Bind::AnyInterface(3000));
     }
 }
